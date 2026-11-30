@@ -1061,7 +1061,8 @@ mipmap_t fread_mipmap(FILE *file)
 	m.lvl = calloc(m.lvl_count, sizeof(mipmap_level_t));
 	m.fulldim.x = fread_LE32(file);
 	m.fulldim.y = fread_LE32(file);
-	m.total_bytes = fread_LE32(file);
+	m.total_bytes = fread_LE32(file);	// replaced below with a total computed with our own struct sizes
+	size_t total_bytes = m.lvl_count * sizeof(mipmap_level_t);
 
 	// Read each level
 	for (il=0; il < m.lvl_count; il++)
@@ -1076,8 +1077,9 @@ mipmap_t fread_mipmap(FILE *file)
 		m.lvl[il].scale.y = u32_as_float(fread_LE32(file));
 		m.lvl[il].total_bytes = fread_LE32(file);
 
-		// Alloc contiguous pixel buffer for whole mipmap level
-		ptr = m.lvl[il].total_bytes ? calloc(m.lvl[il].total_bytes - mul_x_by_y_xyi(m.lvl[il].tilecount) * sizeof(raster_t), 1) : NULL;
+		// Alloc contiguous pixel buffer for whole mipmap level, using the whole stored total as the stored total includes the raster_t size of the writer which can differ from ours
+		ptr = m.lvl[il].total_bytes ? calloc(m.lvl[il].total_bytes, 1) : NULL;
+		size_t pixel_bytes = 0;
 
 		// Alloc array of tiles
 		if (mul_x_by_y_xyi(m.lvl[il].tilecount))
@@ -1108,12 +1110,18 @@ mipmap_t fread_mipmap(FILE *file)
 			fread_override(ptr, elem_size, mode == IMAGE_USE_BUF ? r.buf_size : mul_x_by_y_xyi(r.dim), file);
 
 			m.lvl[il].r[ir] = r;
-			if (mode == IMAGE_USE_BUF)
-				ptr = &ptr[r.buf_size];
-			else
-				ptr = &ptr[mul_x_by_y_xyi(r.dim) * elem_size];
+			size_t tile_bytes = mode == IMAGE_USE_BUF ? r.buf_size : mul_x_by_y_xyi(r.dim) * elem_size;
+			ptr = &ptr[tile_bytes];
+			pixel_bytes += tile_bytes;
 		}
+
+		// Recompute the level total using our own raster_t size
+		m.lvl[il].total_bytes = mul_x_by_y_xyi(m.lvl[il].tilecount) * sizeof(raster_t) + pixel_bytes;
+		total_bytes += m.lvl[il].total_bytes;
 	}
+
+	// Set the mipmap total from the recomputed level totals
+	m.total_bytes = total_bytes;
 
 	return m;
 }
