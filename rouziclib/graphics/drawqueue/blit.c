@@ -326,10 +326,11 @@ static __m128 dqs_image_filter_flattop_ps(const uint8_t *im, xyi_t dim, __m128 i
 	__m128 sum, pixel, weight, p, startv, endv, increment;
 	xyi_t ip, start, end;
 
-	// Calculate the two-dimensional integer filter bounds with SIMD
+	// Calculate the two-dimensional integer filter bounds with SIMD, the pixels strictly inside the footprint as those on its edge
+	// weigh 0 (it's at least a pixel wide)
 	sum = _mm_setzero_ps();
-	startv = _mm_ceil_ps(_mm_max_ps(sum, _mm_sub_ps(pif, pscale)));
-	endv = _mm_floor_ps(_mm_min_ps(im_limit, _mm_add_ps(pif, pscale)));
+	startv = _mm_max_ps(sum, _mm_add_ps(_mm_floor_ps(_mm_sub_ps(pif, pscale)), _mm_set1_ps(1.f)));
+	endv = _mm_min_ps(im_limit, _mm_sub_ps(_mm_ceil_ps(_mm_add_ps(pif, pscale)), _mm_set1_ps(1.f)));
 	_mm_storel_epi64((__m128i *) &start, _mm_cvtps_epi32(startv));
 	_mm_storel_epi64((__m128i *) &end, _mm_cvtps_epi32(endv));
 	increment = _mm_set_ps(0.f, 0.f, 0.f, 1.f);
@@ -360,10 +361,10 @@ static frgb_t dqs_image_filter_flattop(const uint8_t *im, xyi_t dim, int fmt, xy
 	// Derive the flat-top integration bounds and fractional knee
 	knee.x = 0.5f-fabsf(fmodf(pscale.x, 1.f)-0.5f);
 	knee.y = 0.5f-fabsf(fmodf(pscale.y, 1.f)-0.5f);
-	start.x = MAXN(0, (int) ceil(pif.x-pscale.x));
-	start.y = MAXN(0, (int) ceil(pif.y-pscale.y));
-	end.x = MINN(dim.x-1, (int) floor(pif.x+pscale.x));
-	end.y = MINN(dim.y-1, (int) floor(pif.y+pscale.y));
+	start.x = MAXN(0, (int) floor(pif.x-pscale.x) + 1);	// strictly inside the footprint, its edge weighing 0
+	start.y = MAXN(0, (int) floor(pif.y-pscale.y) + 1);
+	end.x = MINN(dim.x-1, (int) ceil(pif.x+pscale.x) - 1);
+	end.y = MINN(dim.y-1, (int) ceil(pif.y+pscale.y) - 1);
 
 	// Accumulate all source pixels covered by the separable kernel
 	for (i.y=start.y; i.y<=end.y; i.y++)

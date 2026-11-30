@@ -445,8 +445,9 @@ float4 image_filter_flattop(global float4 *im, int2 im_dim, const int fmt, float
 
 	knee = 0.5f - fabs(fmod(pscale, 1.f) - 0.5f);
 
-	start = max(0.f, ceil(pif - pscale));
-	end = min(convert_float2(im_dim - 1), floor(pif + pscale));
+	// The pixels strictly inside the footprint, those on its edge weighing 0 (it's at least a pixel wide)
+	start = max(0.f, floor(pif - pscale) + 1.f);
+	end = min(convert_float2(im_dim - 1), ceil(pif + pscale) - 1.f);
 
 	for (i.y = start.y; i.y <= end.y; i.y+=1.f)
 		for (i.x = start.x; i.x <= end.x; i.x+=1.f)

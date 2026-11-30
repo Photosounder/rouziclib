@@ -121,8 +121,8 @@ void drawq_deinit()
 
 void drawq_run()
 {
-	// Append the configurable gamma output transform for GPU renderers
-	if (fb->output_transfer==FB_OUTPUT_GAMMA && (fb->use_drawq==DRAWQ_MODE_OPENCL || fb->use_drawq==DRAWQ_MODE_VULKAN))
+	// Append the configurable gamma output transform for OpenCL, the Vulkan shader encoding it in its last step instead
+	if (fb->output_transfer==FB_OUTPUT_GAMMA && fb->use_drawq==DRAWQ_MODE_OPENCL)
 	{
 		double output_gamma = fb->output_gamma > 0. ? fb->output_gamma : 2.2;
 		draw_gamma_bandaid(1. / output_gamma);

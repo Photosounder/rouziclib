@@ -38,7 +38,7 @@ layout(push_constant) uniform DrawQueueConstants
 	uint random_seed;
 	uint output_bgra;
 	uint layer_count;
-	uint layer_pad;
+	float output_gamma_inv;		// the gamma output transfer's exponent (1/2.2), 0 for sRGB
 	vec4 layer_map[MAX_LAYERS];	// texels per framebuffer pixel, and the framebuffer position of the first texel
 	uint layer_flags[MAX_LAYERS];	// 1: antialiased nearest, bits 1-2: alpha (0 opaque, 1 premultiplied, 2 transmittance), 8: blended over, 16: read from the buffer
 	uint layer_offset[MAX_LAYERS];	// the rasters' offsets in the resource buffer
@@ -179,7 +179,7 @@ vec4 linear_to_srgb(vec4 linear_pixel, uint seed)
 	const float transition_zero = 0.3 * dither_scale;
 	const float transition_one = 0.9 * dither_scale;
 	const float transition_mul = 1.0 / (transition_one - transition_zero);
-	vec3 srgb_pixel = lsrgb(clamp(linear_pixel.rgb, 0.0, 1.0));
+	vec3 srgb_pixel = constants.output_gamma_inv > 0.0 ? pow(clamp(linear_pixel.rgb, 0.0, 1.0), vec3(constants.output_gamma_inv)) : lsrgb(clamp(linear_pixel.rgb, 0.0, 1.0));	// the output transfer, gamma or sRGB
 	uint random_value = rand_xsm32(seed);
 	float random_uniform = float(random_value) * (2.3283064e-10 / max_s) - (0.5 / max_s);
 	float random_gaussian = rand01_to_gaussian_approx(float(random_value) * 2.3283064e-10) * dither_scale;
@@ -554,12 +554,13 @@ vec4 filter_blit(uint data_base, int format, ivec2 dimensions, vec2 image_positi
 	ivec2 start, end, sample_zero = ivec2(0);
 	vec2 knee = vec2(0.0), weight_zero = vec2(0.0);
 
-	// A flat-top filter covers the footprint of the screen pixel, clamped to the image
+	// A flat-top filter covers the footprint of the screen pixel, clamped to the image, the pixels on its edge left out as they weigh 0
+	// (the footprint being at least a pixel wide), so that a blit at its size on whole pixels reads one pixel instead of nine
 	if (flattop)
 	{
 		knee = 0.5-abs(mod(pixel_scale, 1.0)-0.5);
-		start = max(ivec2(0), ivec2(ceil(image_position-pixel_scale)));
-		end = min(dimensions-1, ivec2(floor(image_position+pixel_scale)));
+		start = max(ivec2(0), ivec2(floor(image_position-pixel_scale))+1);
+		end = min(dimensions-1, ivec2(ceil(image_position+pixel_scale))-1);
 	}
 	// Antialiased nearest covers the nearest pixel, plus its neighbour on each axis where its weight is below 1, inside the image
 	else

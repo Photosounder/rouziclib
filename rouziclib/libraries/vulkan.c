@@ -12,7 +12,7 @@ typedef struct
 	uint32_t random_seed;
 	uint32_t output_bgra;
 	uint32_t layer_count;		// the layers composited at the start, see vk_layer_add()
-	uint32_t layer_pad;
+	float output_gamma_inv;		// the gamma output transfer's exponent (1/2.2), 0 for sRGB
 	float layer_map[RL_VK_MAX_LAYERS][4];
 	uint32_t layer_flags[RL_VK_MAX_LAYERS];
 	uint32_t layer_offset[RL_VK_MAX_LAYERS];	// the rasters' offsets in the resource buffer, read from there without textures
@@ -1399,6 +1399,10 @@ static int vk_drawq_run_frame()
 
 	// Dispatch one shader invocation for each eight-by-eight tile covering the framebuffer
 	vk_drawq_constants_t constants = { fb->w, fb->h, fb->sector_w, fb->sector_size, rand32(), copy_output && fb->vk.swapchain_format==VK_FORMAT_B8G8R8A8_UNORM };
+
+	// The output transfer, encoded by the shader's last step: gamma (2.2 by default) or sRGB
+	if (fb->output_transfer == FB_OUTPUT_GAMMA)
+		constants.output_gamma_inv = 1. / (fb->output_gamma > 0. ? fb->output_gamma : 2.2);
 
 	// The layers composited at the start of the shader
 	constants.layer_count = fb->vk.layer_count;
