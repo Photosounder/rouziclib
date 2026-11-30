@@ -423,6 +423,20 @@ void drawq_add_sectors_for_area(recti_t bb)
 			drawq_add_sector_id(iy*fb->sector_w + ix);	// add sector reference
 }
 
+int drawq_sector_has_content(int32_t sector_id)
+{
+	int layers = 0;
+
+	// Layers the Vulkan shader composites under the queue aren't in the sectors' lists, so with them every sector has something,
+	// as when they were blitted (see vk_layer_add())
+	#ifdef RL_VULKAN
+	layers = fb->use_drawq==DRAWQ_MODE_VULKAN && fb->vk.layer_count > 0;
+	#endif
+
+	// Something to draw at the current bracket level, which effects and black shapes only apply to
+	return (fb->sector_count[sector_id] > 0 || layers) && fb->pending_bracket[sector_id] == 0;
+}
+
 void drawq_add_sectors_for_already_set_sectors()	// adds sectors for the current main queue entry only if the sectors already had something to draw (useful for applied effects, such as multiplication)
 {
 	int sector_id;
@@ -438,7 +452,7 @@ void drawq_add_sectors_for_already_set_sectors()	// adds sectors for the current
 			sector_id = ip.y*fb->sector_w + ip.x;
 
 			// if the sector contains something at the current bracket level
-			if (fb->sector_count[sector_id] > 0 && fb->pending_bracket[sector_id] == 0)
+			if (drawq_sector_has_content(sector_id))
 				drawq_add_sector_id(sector_id);
 		}
 }

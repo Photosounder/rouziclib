@@ -11,7 +11,12 @@ typedef struct
 	int32_t sector_size;
 	uint32_t random_seed;
 	uint32_t output_bgra;
-} vk_drawq_constants_t;
+	uint32_t layer_count;		// the layers composited at the start, see vk_layer_add()
+	uint32_t layer_pad;
+	float layer_map[RL_VK_MAX_LAYERS][4];
+	uint32_t layer_flags[RL_VK_MAX_LAYERS];
+	uint32_t layer_offset[RL_VK_MAX_LAYERS];	// the rasters' offsets in the resource buffer, read from there without textures
+} vk_drawq_constants_t;		// 128 bytes, the shader's push constant block (std430), the size every GPU allows
 
 const char *get_vk_error_string(VkResult err)
 {
@@ -550,8 +555,8 @@ static VkResult vk_create_swapchain()
 	// pixelated upscaling (upscale_nearest), vk_drawq_run() blits the framebuffer up into images of the window's size, nearest-neighbour
 	if (fb->pixel_scale > 1 && !fb->vk.upscale_nearest && drawable_width > 0 && drawable_height > 0)
 	{
-		drawable_width = idiv_ceil(drawable_width, fb->pixel_scale);
-		drawable_height = idiv_ceil(drawable_height, fb->pixel_scale);
+		drawable_width = MAXN(1, (int) ceil(drawable_width / fb->pixel_scale - 1e-9));
+		drawable_height = MAXN(1, (int) ceil(drawable_height / fb->pixel_scale - 1e-9));
 	}
 
 	// The drawable size (divided by the pixel scale) when the surface allows it: right after a rotation Android still gives the surface's old size as its current
@@ -707,7 +712,27 @@ static VkResult vk_create_pipeline()
 {
 	VkResult ret;
 	VkShaderModule shader_module;
-	VkDescriptorSetLayoutBinding bindings[5];
+	VkDescriptorSetLayoutBinding bindings[6];
+	VkSampler samplers[RL_VK_MAX_LAYERS];
+	VkFormatProperties layer_properties;
+	VkPhysicalDeviceProperties device_properties;
+
+	// The layers' 16-bit linear RGBA textures, filtered by the sampler when the GPU can, otherwise no textures, the shader reading the
+	// rasters from the resource buffer and filtering them itself
+	vkGetPhysicalDeviceFormatProperties(fb->vk.gpu, VK_FORMAT_R16G16B16A16_UNORM, &layer_properties);
+	vkGetPhysicalDeviceProperties(fb->vk.gpu, &device_properties);
+	fb->vk.layers_supported = (layer_properties.optimalTilingFeatures & VK_FORMAT_FEATURE_SAMPLED_IMAGE_BIT) && device_properties.limits.maxPushConstantsSize >= sizeof(vk_drawq_constants_t);
+	fb->vk.layer_filter_manual = (layer_properties.optimalTilingFeatures & VK_FORMAT_FEATURE_SAMPLED_IMAGE_FILTER_LINEAR_BIT) == 0;
+	fb->vk.max_image_dim = device_properties.limits.maxImageDimension2D;
+
+	// The layers' sampler, linear unless the shader filters, a transparent black border outside them as the drawing queue's blits
+	// take nothing from outside the image
+	VkFilter layer_filter = fb->vk.layer_filter_manual ? VK_FILTER_NEAREST : VK_FILTER_LINEAR;
+	VkSamplerCreateInfo sampler_info = { .sType=VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO, .magFilter=layer_filter, .minFilter=layer_filter, .mipmapMode=VK_SAMPLER_MIPMAP_MODE_NEAREST, .addressModeU=VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_BORDER, .addressModeV=VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_BORDER, .addressModeW=VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_BORDER, .minLod=0.f, .maxLod=0.f, .borderColor=VK_BORDER_COLOR_FLOAT_TRANSPARENT_BLACK, .unnormalizedCoordinates=VK_FALSE };
+	ret = vkCreateSampler(fb->vk.device, &sampler_info, NULL, &fb->vk.layer_sampler);
+	VK_ERR_RET("vkCreateSampler", ret);
+	for (int i=0; i < RL_VK_MAX_LAYERS; i++)
+		samplers[i] = fb->vk.layer_sampler;
 
 	// Describe four storage buffers and one storage image used by the compute shader
 	memset(bindings, 0, sizeof(bindings));
@@ -722,7 +747,12 @@ static VkResult vk_create_pipeline()
 	bindings[4].descriptorType=VK_DESCRIPTOR_TYPE_STORAGE_IMAGE;
 	bindings[4].descriptorCount=1;
 	bindings[4].stageFlags=VK_SHADER_STAGE_COMPUTE_BIT;
-	VkDescriptorSetLayoutCreateInfo layout_info = { .sType=VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO, .bindingCount=5, .pBindings=bindings };
+	bindings[5].binding=5;
+	bindings[5].descriptorType=VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
+	bindings[5].descriptorCount=RL_VK_MAX_LAYERS;
+	bindings[5].stageFlags=VK_SHADER_STAGE_COMPUTE_BIT;
+	bindings[5].pImmutableSamplers=samplers;
+	VkDescriptorSetLayoutCreateInfo layout_info = { .sType=VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO, .bindingCount=6, .pBindings=bindings };
 	ret = vkCreateDescriptorSetLayout(fb->vk.device, &layout_info, NULL, &fb->vk.descriptor_layout);
 	VK_ERR_RET("vkCreateDescriptorSetLayout", ret);
 
@@ -743,15 +773,187 @@ static VkResult vk_create_pipeline()
 	VK_ERR_RET("vkCreateComputePipelines", ret);
 
 	// Allocate enough descriptors for every in-flight output image
-	VkDescriptorPoolSize pool_sizes[2] = {
+	VkDescriptorPoolSize pool_sizes[3] = {
 		{ VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 4*RL_VK_FRAMES_IN_FLIGHT },
-		{ VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, RL_VK_FRAMES_IN_FLIGHT }
+		{ VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, RL_VK_FRAMES_IN_FLIGHT },
+		{ VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, RL_VK_MAX_LAYERS*RL_VK_FRAMES_IN_FLIGHT }
 	};
-	VkDescriptorPoolCreateInfo pool_info = { .sType=VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO, .maxSets=RL_VK_FRAMES_IN_FLIGHT, .poolSizeCount=2, .pPoolSizes=pool_sizes };
+	VkDescriptorPoolCreateInfo pool_info = { .sType=VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO, .maxSets=RL_VK_FRAMES_IN_FLIGHT, .poolSizeCount=3, .pPoolSizes=pool_sizes };
 	ret = vkCreateDescriptorPool(fb->vk.device, &pool_info, NULL, &fb->vk.descriptor_pool);
 	VK_ERR_RET("vkCreateDescriptorPool", ret);
 
 	return VK_SUCCESS;
+}
+
+static void vk_destroy_layer_image(vk_layer_image_t *li)
+{
+	// Release a layer's texture (no frame uses it once the frame's fence has passed)
+	if (li->view)
+		vkDestroyImageView(fb->vk.device, li->view, NULL);
+	if (li->image)
+		vkDestroyImage(fb->vk.device, li->image, NULL);
+	if (li->memory)
+		vkFreeMemory(fb->vk.device, li->memory, NULL);
+	memset(li, 0, sizeof(*li));
+}
+
+static VkResult vk_create_layer_image(vk_layer_image_t *li, int32_t w, int32_t h, VkFormat format)
+{
+	VkResult ret;
+	VkMemoryRequirements requirements;
+	uint32_t memory_type;
+
+	// A texture that copies of a raster's uploaded rows go into and that the compute shader samples
+	memset(li, 0, sizeof(*li));
+	VkImageCreateInfo image_info = { .sType=VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO, .imageType=VK_IMAGE_TYPE_2D, .format=format, .extent={w, h, 1}, .mipLevels=1, .arrayLayers=1, .samples=VK_SAMPLE_COUNT_1_BIT, .tiling=VK_IMAGE_TILING_OPTIMAL, .usage=VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT, .sharingMode=VK_SHARING_MODE_EXCLUSIVE, .initialLayout=VK_IMAGE_LAYOUT_UNDEFINED };
+	ret = vkCreateImage(fb->vk.device, &image_info, NULL, &li->image);
+	VK_ERR_RET("vkCreateImage (layer)", ret);
+	vkGetImageMemoryRequirements(fb->vk.device, li->image, &requirements);
+	memory_type=vk_find_memory_type(requirements.memoryTypeBits, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
+	if (memory_type==UINT32_MAX)
+	{
+		vk_destroy_layer_image(li);
+		return VK_ERROR_FEATURE_NOT_PRESENT;
+	}
+	VkMemoryAllocateInfo allocation_info = { .sType=VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO, .allocationSize=requirements.size, .memoryTypeIndex=memory_type };
+	ret = vkAllocateMemory(fb->vk.device, &allocation_info, NULL, &li->memory);
+	VK_ERR_RET("vkAllocateMemory (layer)", ret);
+	ret = vkBindImageMemory(fb->vk.device, li->image, li->memory, 0);
+	VK_ERR_RET("vkBindImageMemory (layer)", ret);
+	VkImageViewCreateInfo view_info = { .sType=VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO, .image=li->image, .viewType=VK_IMAGE_VIEW_TYPE_2D, .format=format, .subresourceRange={VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1} };
+	ret = vkCreateImageView(fb->vk.device, &view_info, NULL, &li->view);
+	VK_ERR_RET("vkCreateImageView (layer)", ret);
+	li->w = w;
+	li->h = h;
+	li->layout = VK_IMAGE_LAYOUT_UNDEFINED;
+	return VK_SUCCESS;
+}
+
+static VkResult vk_layers_prepare()
+{
+	VkResult ret;
+
+	// The empty texture for the bindings no layer uses, 8-bit as every GPU samples those
+	if (fb->vk.empty_image.image == VK_NULL_HANDLE)
+	{
+		ret = vk_create_layer_image(&fb->vk.empty_image, 1, 1, VK_FORMAT_R8G8B8A8_UNORM);
+		VK_ERR_RET("vk_create_layer_image (empty)", ret);
+	}
+
+	// Each layer's texture at its raster's size, made again when the size changes, none when the shader reads the rasters from the buffer
+	for (int i=0; i < fb->vk.layer_count && fb->vk.layer_filter_manual==0; i++)
+	{
+		vk_layer_t *l = &fb->vk.layer[i];
+		vk_layer_image_t *li = &fb->vk.layer_image[i];
+		if (li->image && li->w == l->w && li->h == l->h)
+			continue;
+		vk_destroy_layer_image(li);
+		ret = vk_create_layer_image(li, l->w, l->h, VK_FORMAT_R16G16B16A16_UNORM);
+		if (ret != VK_SUCCESS)
+		{
+			// The layers aren't composited from textures any more, the window module blitting them again from the next frame
+			fb->vk.layer_count = 0;
+			fb->vk.layers_supported = 0;
+			return ret;
+		}
+	}
+	return VK_SUCCESS;
+}
+
+static void vk_layers_record(VkCommandBuffer command_buffer)
+{
+	// The empty texture cleared once, its layout then being the one the shader reads it in
+	vk_layer_image_t *ei = &fb->vk.empty_image;
+	if (ei->layout == VK_IMAGE_LAYOUT_UNDEFINED)
+	{
+		VkClearColorValue zero = {{0.f, 0.f, 0.f, 0.f}};
+		VkImageSubresourceRange range = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1 };
+		VkImageMemoryBarrier to_dst = { .sType=VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER, .srcAccessMask=0, .dstAccessMask=VK_ACCESS_TRANSFER_WRITE_BIT, .oldLayout=VK_IMAGE_LAYOUT_UNDEFINED, .newLayout=VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, .srcQueueFamilyIndex=VK_QUEUE_FAMILY_IGNORED, .dstQueueFamilyIndex=VK_QUEUE_FAMILY_IGNORED, .image=ei->image, .subresourceRange=range };
+		vkCmdPipelineBarrier(command_buffer, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 0, NULL, 0, NULL, 1, &to_dst);
+		vkCmdClearColorImage(command_buffer, ei->image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, &zero, 1, &range);
+		VkImageMemoryBarrier to_read = { .sType=VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER, .srcAccessMask=VK_ACCESS_TRANSFER_WRITE_BIT, .dstAccessMask=VK_ACCESS_SHADER_READ_BIT, .oldLayout=VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, .newLayout=VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, .srcQueueFamilyIndex=VK_QUEUE_FAMILY_IGNORED, .dstQueueFamilyIndex=VK_QUEUE_FAMILY_IGNORED, .image=ei->image, .subresourceRange=range };
+		vkCmdPipelineBarrier(command_buffer, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0, 0, NULL, 0, NULL, 1, &to_read);
+		ei->layout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+	}
+
+	// Each layer's changed rows copied from the resource buffer into its texture on the GPU, the whole raster when its texture is
+	// new or the raster moved in the buffer (or the buffer was made again), nothing when it didn't change or has no texture
+	for (int i=0; i < fb->vk.layer_count && fb->vk.layer_filter_manual==0; i++)
+	{
+		vk_layer_t *l = &fb->vk.layer[i];
+		vk_layer_image_t *li = &fb->vk.layer_image[i];
+		int whole = li->layout == VK_IMAGE_LAYOUT_UNDEFINED || li->copied_buffer != fb->vk.resource_data.buffer || li->copied_offset != l->offset;
+		int32_t y0 = whole ? 0 : MAXN(0, l->y0), y1 = whole ? l->h : MINN(l->h, l->y1);
+		if (y1 <= y0)
+			continue;
+
+		// The texture made writable after earlier frames' reads, and the buffer's rows readable after their upload (by the host into a
+		// mapped buffer or by a copy from staging)
+		VkImageSubresourceRange range = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1 };
+		VkImageMemoryBarrier to_dst = { .sType=VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER, .srcAccessMask=whole ? 0 : VK_ACCESS_SHADER_READ_BIT, .dstAccessMask=VK_ACCESS_TRANSFER_WRITE_BIT, .oldLayout=whole ? VK_IMAGE_LAYOUT_UNDEFINED : li->layout, .newLayout=VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, .srcQueueFamilyIndex=VK_QUEUE_FAMILY_IGNORED, .dstQueueFamilyIndex=VK_QUEUE_FAMILY_IGNORED, .image=li->image, .subresourceRange=range };
+		VkBufferMemoryBarrier rows_ready = { .sType=VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER, .srcAccessMask=VK_ACCESS_HOST_WRITE_BIT | VK_ACCESS_TRANSFER_WRITE_BIT, .dstAccessMask=VK_ACCESS_TRANSFER_READ_BIT, .srcQueueFamilyIndex=VK_QUEUE_FAMILY_IGNORED, .dstQueueFamilyIndex=VK_QUEUE_FAMILY_IGNORED, .buffer=fb->vk.resource_data.buffer, .offset=0, .size=VK_WHOLE_SIZE };
+		vkCmdPipelineBarrier(command_buffer, VK_PIPELINE_STAGE_HOST_BIT | VK_PIPELINE_STAGE_TRANSFER_BIT | VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 0, NULL, 1, &rows_ready, 1, &to_dst);
+
+		// The rows, 8 bytes per pixel (RGBA 1.15, read as 16-bit unsigned normalised values that the shader scales back)
+		VkBufferImageCopy copy = { .bufferOffset=l->offset + (VkDeviceSize) y0 * l->w * 8, .bufferRowLength=l->w, .bufferImageHeight=0, .imageSubresource={VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1}, .imageOffset={0, y0, 0}, .imageExtent={l->w, y1-y0, 1} };
+		vkCmdCopyBufferToImage(command_buffer, fb->vk.resource_data.buffer, li->image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &copy);
+
+		// Then readable by the shader
+		VkImageMemoryBarrier to_read = { .sType=VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER, .srcAccessMask=VK_ACCESS_TRANSFER_WRITE_BIT, .dstAccessMask=VK_ACCESS_SHADER_READ_BIT, .oldLayout=VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, .newLayout=VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, .srcQueueFamilyIndex=VK_QUEUE_FAMILY_IGNORED, .dstQueueFamilyIndex=VK_QUEUE_FAMILY_IGNORED, .image=li->image, .subresourceRange=range };
+		vkCmdPipelineBarrier(command_buffer, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0, 0, NULL, 0, NULL, 1, &to_read);
+		li->layout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+		li->copied_buffer = fb->vk.resource_data.buffer;
+		li->copied_offset = l->offset;
+	}
+}
+
+int vk_layers_available()
+{
+	// Layers can be composited by the shader when Vulkan draws and the GPU samples 16-bit linear RGBA textures (or the shader reads
+	// the rasters from the resource buffer when it can't filter them)
+	return fb->use_drawq==DRAWQ_MODE_VULKAN && fb->vk.initialised && fb->vk.layers_supported;
+}
+
+int vk_layer_fits(raster_t *r, rect_t rect)
+{
+	xy_t pscale, pos;
+
+	// A linear 1.15 raster (lrgb, with or without alpha or transmittance) shown at any positive scale, magnified by texture
+	// filtering (bilinear, or antialiased nearest), or by the shader's flat-top filter like the drawing queue's blits
+	if (r->l==NULL || r->srgb || r->f || r->sq || r->buf || r->dim.x < 1 || r->dim.y < 1 ||
+		(uint32_t) r->dim.x > fb->vk.max_image_dim || (uint32_t) r->dim.y > fb->vk.max_image_dim)
+		return 0;
+
+	// Without textures the size goes to the shader in 13 bits each
+	if (fb->vk.layer_filter_manual && (r->dim.x > 8191 || r->dim.y > 8191))
+		return 0;
+	rect_range_and_dim_to_scale_offset(rect, r->dim, &pscale, &pos, 0);
+	return pscale.x > 0. && pscale.y > 0.;
+}
+
+void vk_layer_add(raster_t *r, rect_t rect, int interp, int blended_over, int changed_y0, int changed_y1)
+{
+	xy_t pscale, pos;
+
+	// Layers composited from textures at the start of the shader, in the order added, under what the drawing queue draws, mapped
+	// like blit_in_rect() with keep_aspect_ratio off maps them (rect in framebuffer pixels), which vk_layer_fits() must allow
+	if (fb->vk.layer_count >= RL_VK_MAX_LAYERS)
+		return;
+	vk_layer_t *l = &fb->vk.layer[fb->vk.layer_count++];
+	rect_range_and_dim_to_scale_offset(rect, r->dim, &pscale, &pos, 0);
+	l->offset = cl_add_raster_to_data_table(r);
+	l->w = r->dim.x;
+	l->h = r->dim.y;
+	l->y0 = MAXN(0, changed_y0);
+	l->y1 = MINN(r->dim.y, changed_y1);
+	l->map[0] = 1. / pscale.x;
+	l->map[1] = 1. / pscale.y;
+	l->map[2] = pos.x;
+	l->map[3] = pos.y;
+
+	// Antialiased nearest when magnified (as blit_in_rect() does it) or the flat-top filter, the alpha as blit_dq_fmt() reads it,
+	// added or blended over the layers below, read from the resource buffer and filtered by the shader when the sampler can't filter
+	l->flags = (interp==AA_NEAREST_INTERP && pscale.x >= 1. && pscale.y >= 1. ? 1 : 0) | ((r->alpha_premul ? (r->transmittance ? 2 : 1) : 0) << 1) | (blended_over ? 8 : 0) | (fb->vk.layer_filter_manual ? 16 | (uint32_t) l->w << 6 | (uint32_t) l->h << 19 : 0);
 }
 
 static VkResult vk_create_frames()
@@ -824,11 +1026,11 @@ int vk_data_buffer_resize(size_t size)
 	// directly once the frame's fence has passed, instead of through a staging buffer and a GPU copy
 	ret = VK_ERROR_FEATURE_NOT_PRESENT;
 	if (RL_VK_FRAMES_IN_FLIGHT==1 && fb->vk.unified_memory)
-		ret = vk_create_buffer(&replacement, MAXN(size, 4), VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT | VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT, 1);
+		ret = vk_create_buffer(&replacement, MAXN(size, 4), VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT | VK_BUFFER_USAGE_TRANSFER_SRC_BIT, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT | VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT, 1);
 
 	// Otherwise use device-local memory filled from staging buffers
 	if (ret != VK_SUCCESS)
-		ret = vk_create_buffer(&replacement, MAXN(size, 4), VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, 0);
+		ret = vk_create_buffer(&replacement, MAXN(size, 4), VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT | VK_BUFFER_USAGE_TRANSFER_SRC_BIT, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, 0);
 	if (ret != VK_SUCCESS)
 	{
 		fprintf_rl(stderr, "vk_data_buffer_resize() failed: %s\n", get_vk_error_string(ret));
@@ -903,7 +1105,12 @@ static void vk_update_descriptors(vk_frame_t *frame, VkImageView output_view)
 		{ fb->vk.resource_data.buffer, 0, VK_WHOLE_SIZE }
 	};
 	VkDescriptorImageInfo image_info = { .imageView=output_view, .imageLayout=VK_IMAGE_LAYOUT_GENERAL };
-	VkWriteDescriptorSet writes[5];
+	VkDescriptorImageInfo layer_info[RL_VK_MAX_LAYERS];
+	VkWriteDescriptorSet writes[6];
+
+	// The layers' textures, the empty one where there's no layer (the sampler is fixed in the layout)
+	for (int i=0; i < RL_VK_MAX_LAYERS; i++)
+		layer_info[i] = (VkDescriptorImageInfo) { .sampler=VK_NULL_HANDLE, .imageView=i < fb->vk.layer_count && fb->vk.layer_filter_manual==0 ? fb->vk.layer_image[i].view : fb->vk.empty_image.view, .imageLayout=VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL };
 
 	// Point this frame's descriptor set at its current resized buffers and image
 	memset(writes, 0, sizeof(writes));
@@ -922,7 +1129,13 @@ static void vk_update_descriptors(vk_frame_t *frame, VkImageView output_view)
 	writes[4].descriptorCount=1;
 	writes[4].descriptorType=VK_DESCRIPTOR_TYPE_STORAGE_IMAGE;
 	writes[4].pImageInfo=&image_info;
-	vkUpdateDescriptorSets(fb->vk.device, 5, writes, 0, NULL);
+	writes[5].sType=VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
+	writes[5].dstSet=frame->descriptor_set;
+	writes[5].dstBinding=5;
+	writes[5].descriptorCount=RL_VK_MAX_LAYERS;
+	writes[5].descriptorType=VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
+	writes[5].pImageInfo=layer_info;
+	vkUpdateDescriptorSets(fb->vk.device, 6, writes, 0, NULL);
 }
 
 static VkResult vk_prepare_frame_buffers(vk_frame_t *frame, VkDeviceSize dirty_size, VkImageView output_view)
@@ -1040,7 +1253,7 @@ static VkResult vk_wait_frame_fence(VkFence fence)
 	return vkWaitForFences(fb->vk.device, 1, &fence, VK_TRUE, UINT64_C(2000000000));
 }
 
-int vk_drawq_run()
+static int vk_drawq_run_frame()
 {
 	VkResult ret;
 	vk_frame_t *frame;
@@ -1099,7 +1312,7 @@ int vk_drawq_run()
 	if (ret==VK_ERROR_OUT_OF_DATE_KHR)
 	{
 		fb->vk.swapchain_dirty=1;
-		return vk_drawq_run();
+		return vk_drawq_run_frame();
 	}
 	if (ret==VK_ERROR_SURFACE_LOST_KHR)
 	{
@@ -1139,6 +1352,10 @@ int vk_drawq_run()
 
 	// Write dirty data straight into a mapped arena, which the GPU stopped reading when the fence passed, or into staging
 	direct_upload=fb->vk.resource_data.mapped!=NULL;
+
+	// The layers' textures made at their sizes before the descriptors point at them
+	if (vk_layers_prepare() != VK_SUCCESS)
+		fprintf_rl(stderr, "vk_layers_prepare() failed, layers are blitted again from the next frame\n");
 	ret=vk_prepare_frame_buffers(frame, direct_upload ? 0 : dirty_size, direct_output ? fb->vk.swapchain_views[image_index] : frame->output_view);
 	if (ret!=VK_SUCCESS)
 		return 0;
@@ -1164,6 +1381,9 @@ int vk_drawq_run()
 		vkCmdCopyBuffer(command_buffer, frame->staging.buffer, fb->vk.resource_data.buffer, upload_count, upload);
 	vk_record_input_barriers(command_buffer, frame, dirty_size!=0 && !direct_upload);
 
+	// The layers' changed rows copied into their textures from the uploaded resource data
+	vk_layers_record(command_buffer);
+
 	// Transition the acquired swapchain image into compute storage after the acquisition semaphore wait at the compute stage
 	if (direct_output)
 	{
@@ -1179,6 +1399,15 @@ int vk_drawq_run()
 
 	// Dispatch one shader invocation for each eight-by-eight tile covering the framebuffer
 	vk_drawq_constants_t constants = { fb->w, fb->h, fb->sector_w, fb->sector_size, rand32(), copy_output && fb->vk.swapchain_format==VK_FORMAT_B8G8R8A8_UNORM };
+
+	// The layers composited at the start of the shader
+	constants.layer_count = fb->vk.layer_count;
+	for (int i=0; i < fb->vk.layer_count; i++)
+	{
+		memcpy(constants.layer_map[i], fb->vk.layer[i].map, sizeof(constants.layer_map[i]));
+		constants.layer_flags[i] = fb->vk.layer[i].flags;
+		constants.layer_offset[i] = fb->vk.layer[i].offset;
+	}
 	vkCmdBindPipeline(command_buffer, VK_PIPELINE_BIND_POINT_COMPUTE, fb->vk.compute_pipeline);
 	if (frame->timestamp_pool)
 		vkCmdWriteTimestamp(command_buffer, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, frame->timestamp_pool, 0);
@@ -1283,6 +1512,14 @@ int vk_drawq_run()
 	fb->vk.dirty_count=0;
 	fb->vk.frame_index=(fb->vk.frame_index+1)%RL_VK_FRAMES_IN_FLIGHT;
 	return 1;
+}
+
+int vk_drawq_run()
+{
+	// The layers added for this frame are only for this frame, whether it was presented or skipped
+	int ret = vk_drawq_run_frame();
+	fb->vk.layer_count = 0;
+	return ret;
 }
 
 void vk_set_desired_present_time(double seconds_from_now)
@@ -1483,6 +1720,11 @@ void vk_deinit()
 	if (fb->vk.device)
 	{
 		vk_destroy_buffer(&fb->vk.resource_data);
+		for (int i=0; i < RL_VK_MAX_LAYERS; i++)
+			vk_destroy_layer_image(&fb->vk.layer_image[i]);
+		vk_destroy_layer_image(&fb->vk.empty_image);
+		if (fb->vk.layer_sampler)
+			vkDestroySampler(fb->vk.device, fb->vk.layer_sampler, NULL);
 		if (fb->vk.compute_pipeline)
 			vkDestroyPipeline(fb->vk.device, fb->vk.compute_pipeline, NULL);
 		if (fb->vk.pipeline_layout)

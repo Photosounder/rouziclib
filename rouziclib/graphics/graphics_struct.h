@@ -145,7 +145,7 @@ typedef struct
 
 	// Scaled display
 	xyi_t real_dim;		// actual dimension of the window before scaling (r.dim is scaled)
-	int pixel_scale, pixel_scale_new, pixel_scale_oldframe;
+	double pixel_scale, pixel_scale_new, pixel_scale_oldframe;	// window pixels per framebuffer pixel, not necessarily whole (4/3 for 3/4)
 
 	#ifdef RL_SDL
 	void *window;

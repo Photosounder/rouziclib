@@ -305,8 +305,6 @@ typedef struct
 	rect_t reach;		// bounding box expanded by CONTOURS_FAR
 } contour_edge_t;
 
-size_t contours_stat_pixels=0, contours_stat_cand=0, contours_stat_corr=0;	// TEMPORARY profiling counters
-
 typedef struct
 {
 	double x;
@@ -398,7 +396,6 @@ void draw_contours_lrgb(xy_t *p, int *cont_start, int cont_count, double radius,
 			while (ic < cross_count && cross[ic].x <= px)
 				winding += cross[ic++].dir;
 			float weight = winding;
-			contours_stat_pixels++;
 
 			// The edges whose reach covers this pixel along the row
 			while (next < cand_count && cand[next]->reach.p0.x <= px)
@@ -414,7 +411,6 @@ void draw_contours_lrgb(xy_t *p, int *cont_start, int cont_count, double radius,
 					continue;
 				}
 				i++;
-				contours_stat_cand++;
 
 				// Position along the edge and signed distance from its line (positive on the side the sum fills)
 				double ex = e->b.x - e->a.x, ey = e->b.y - e->a.y, apx = px - e->a.x, apy = py - e->a.y;
@@ -425,7 +421,6 @@ void draw_contours_lrgb(xy_t *p, int *cont_start, int cont_count, double radius,
 				{
 					if (fabs(s) < CONTOURS_FAR)
 					{
-						contours_stat_corr++;
 						weight += erfr(s) - (s > 0.);
 					}
 					continue;
@@ -436,7 +431,6 @@ void draw_contours_lrgb(xy_t *p, int *cont_start, int cont_count, double radius,
 				if (sq(apx - t*ex) + sq(apy - t*ey) >= far2)
 					continue;
 
-				contours_stat_corr++;
 				xy_t p0 = xy(-apx, -apy), p1 = xy(e->b.x - px, e->b.y - py);
 				weight += calc_subtriangle_pixel_weight(xy_to_xyf(p0), xy_to_xyf(p1)) - subtriangle_angle(p0, p1);
 			}

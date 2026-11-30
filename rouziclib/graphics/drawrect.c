@@ -296,7 +296,7 @@ void draw_black_rect_dq(rect_t box, double radius, double intensity)
 		for (ip.x=bbi.p0.x; ip.x<=bbi.p1.x; ip.x++)
 		{
 			int32_t sector_id = ip.y*fb->sector_w + ip.x;
-			if (fb->sector_count[sector_id] > 0 && fb->pending_bracket[sector_id] == 0)	// if the sector contains something at the current bracket level
+			if (drawq_sector_has_content(sector_id))	// if the sector contains something at the current bracket level
 				drawq_add_sector_id(sector_id);	// add sector reference
 		}
 
@@ -370,7 +370,7 @@ void draw_black_rect_inverted_dq(rect_t box, double radius, double intensity)
 			if (ip.x <= bbi.p0.x || ip.y <= bbi.p0.y || ip.x >= bbi.p1.x || ip.y >= bbi.p1.y)
 			{
 				int32_t sector_id = ip.y*fb->sector_w + ip.x;
-				if (fb->sector_count[sector_id] > 0 && fb->pending_bracket[sector_id] == 0)	// if the sector contains something at the current bracket level
+				if (drawq_sector_has_content(sector_id))	// if the sector contains something at the current bracket level
 					drawq_add_sector_id(sector_id);	// add sector reference
 			}
 #endif	// RL_FREESTANDING

@@ -24,6 +24,11 @@ layout(std430, binding = 3) readonly buffer ResourceDataBuffer
 
 layout(rgba8, binding = 4) uniform writeonly image2D output_image;
 
+// The layers composited at the start, as 16-bit unsigned normalised textures of linear 1.15 rasters, or read from the resource
+// buffer when the GPU can't filter those textures (see vk_layer_add())
+#define MAX_LAYERS 4
+layout(binding = 5) uniform sampler2D layer_tex[MAX_LAYERS];
+
 layout(push_constant) uniform DrawQueueConstants
 {
 	int width;
@@ -32,6 +37,11 @@ layout(push_constant) uniform DrawQueueConstants
 	int sector_size;
 	uint random_seed;
 	uint output_bgra;
+	uint layer_count;
+	uint layer_pad;
+	vec4 layer_map[MAX_LAYERS];	// texels per framebuffer pixel, and the framebuffer position of the first texel
+	uint layer_flags[MAX_LAYERS];	// 1: antialiased nearest, bits 1-2: alpha (0 opaque, 1 premultiplied, 2 transmittance), 8: blended over, 16: read from the buffer
+	uint layer_offset[MAX_LAYERS];	// the rasters' offsets in the resource buffer
 } constants;
 
 #define DQT_BRACKET_OPEN 1
@@ -616,6 +626,141 @@ vec4 draw_blit(uint base, vec4 pixel, vec2 position, int type)
 	return pixel+filter_blit(data_base, format, dimensions, image_position, pixel_scale, flattop, slope);
 }
 
+vec4 sample_layer(int index, vec2 uv)
+{
+	// Constant indices into the texture array, which don't need dynamic indexing
+	switch (index)
+	{
+		case 0: return textureLod(layer_tex[0], uv, 0.0) * (65535.0/32768.0);
+		case 1: return textureLod(layer_tex[1], uv, 0.0) * (65535.0/32768.0);
+		case 2: return textureLod(layer_tex[2], uv, 0.0) * (65535.0/32768.0);
+		case 3: return textureLod(layer_tex[3], uv, 0.0) * (65535.0/32768.0);
+	}
+	return vec4(0.0);
+}
+
+vec4 fetch_layer(int index, ivec2 p, vec2 dims)
+{
+	// The texel straight from the resource buffer when the layer has no texture
+	if ((constants.layer_flags[index] & 16u) != 0u)
+		return read_lrgba_pixel(constants.layer_offset[index], p.y*int(dims.x) + p.x);
+
+	vec4 texel = vec4(0.0);
+	switch (index)
+	{
+		case 0: texel = texelFetch(layer_tex[0], p, 0); break;
+		case 1: texel = texelFetch(layer_tex[1], p, 0); break;
+		case 2: texel = texelFetch(layer_tex[2], p, 0); break;
+		case 3: texel = texelFetch(layer_tex[3], p, 0); break;
+	}
+	return texel * (65535.0/32768.0);
+}
+
+vec4 sample_layer_bilinear(int index, vec2 coord, vec2 dims)
+{
+	// Bilinear filtering from the 4 nearest texels, for GPUs that can't filter the format, texels outside the image adding nothing
+	vec2 c0 = floor(coord);
+	vec2 f = coord - c0;
+	ivec2 i0 = ivec2(c0), hi = ivec2(dims) - 1;
+	vec4 sum = vec4(0.0);
+	for (int dy=0; dy < 2; dy++)
+		for (int dx=0; dx < 2; dx++)
+		{
+			ivec2 p = i0 + ivec2(dx, dy);
+			float w = (dx==0 ? 1.0-f.x : f.x) * (dy==0 ? 1.0-f.y : f.y);
+			bool inside = all(greaterThanEqual(p, ivec2(0))) && all(lessThanEqual(p, hi));
+			sum += (inside ? w : 0.0) * fetch_layer(index, clamp(p, ivec2(0), hi), dims);
+		}
+	return sum;
+}
+
+vec4 flattop_layer(int index, vec2 image_position, vec2 pixel_scale, vec2 dims, out float weight_sum)
+{
+	// The flat-top filter as filter_blit() applies it, its slope as calc_flattop_slope() gives it, for a footprint of at least one texel
+	vec2 knee = 0.5-abs(mod(pixel_scale, 1.0)-0.5);
+	vec2 midpoint = floor(pixel_scale+0.5);
+	vec2 trough = 2.0*midpoint - midpoint*midpoint/pixel_scale;
+	vec2 slope = -((1.0-knee/pixel_scale)/trough) / (pixel_scale-knee);
+	// The texels strictly inside the footprint, those at its edge weighing 0, so that a layer at its size on whole pixels reads one
+	ivec2 start = max(ivec2(0), ivec2(floor(image_position-pixel_scale))+1);
+	ivec2 end = min(ivec2(dims)-1, ivec2(ceil(image_position+pixel_scale))-1);
+
+	// The texels in the footprint, inside the image, and the sum of their weights for the alpha of opaque or transmittance layers
+	vec4 sum = vec4(0.0);
+	weight_sum = 0.0;
+	for (int y=start.y; y <= end.y; y++)
+		for (int x=start.x; x <= end.x; x++)
+		{
+			float weight = flattop_weight(image_position, vec2(x,y), knee, slope, pixel_scale);
+			sum += fetch_layer(index, ivec2(x,y), dims)*weight;
+			weight_sum += weight;
+		}
+	return sum;
+}
+
+vec2 layer_size(int index)
+{
+	// The raster's size from the flags' upper bits (width in bits 6-18, height in bits 19-31) when it has no texture
+	uint flags = constants.layer_flags[index];
+	if ((flags & 16u) != 0u)
+		return vec2(float((flags >> 6u) & 8191u), float(flags >> 19u));
+
+	switch (index)
+	{
+		case 0: return vec2(textureSize(layer_tex[0], 0));
+		case 1: return vec2(textureSize(layer_tex[1], 0));
+		case 2: return vec2(textureSize(layer_tex[2], 0));
+		case 3: return vec2(textureSize(layer_tex[3], 0));
+	}
+	return vec2(1.0);
+}
+
+vec4 composite_layers(vec2 position)
+{
+	vec4 pixel = vec4(0.0);
+
+	// Each layer bottom to top, read where draw_blit() would read it with the same filter, texels outside the image adding nothing
+	for (int index=0; index < int(constants.layer_count); index++)
+	{
+		vec4 map = constants.layer_map[index];
+		uint flags = constants.layer_flags[index];
+		vec2 dims = layer_size(index);
+		vec2 image_position = map.xy*(position-map.zw);
+		vec4 sum;
+		float weight;
+
+		// Antialiased nearest (magnified only) as one bilinear sample between the nearest texel and the next with the same weights
+		if ((flags & 1u) != 0u)
+		{
+			vec2 sample_zero = floor(image_position);
+			vec2 weight_zero = aa_nearest_weights(image_position, sample_zero, map.xy);
+			vec2 coord = sample_zero + 1.0 - weight_zero;
+			vec2 inside = weight_zero*step(0.0, sample_zero)*step(sample_zero, dims-1.0) + (1.0-weight_zero)*step(0.0, sample_zero+1.0)*step(sample_zero+1.0, dims-1.0);
+			sum = (flags & 16u) != 0u ? sample_layer_bilinear(index, coord, dims) : sample_layer(index, (coord+0.5)/dims);
+			weight = inside.x*inside.y;
+		}
+		// The sampler's bilinear filtering when magnifying, which is what the flat-top filter is then, a transparent black border
+		else if ((flags & 16u) == 0u && all(lessThanEqual(map.xy, vec2(1.0))))
+		{
+			vec2 inside = clamp(min(image_position+1.0, dims-image_position), 0.0, 1.0);
+			sum = sample_layer(index, (image_position+0.5)/dims);
+			weight = inside.x*inside.y;
+		}
+		// Otherwise the flat-top filter from texel fetches, when reducing or when the sampler can't filter the format
+		else
+			sum = flattop_layer(index, image_position, max(vec2(1.0), map.xy), dims, weight);
+		vec4 colour = sum;
+
+		// The alpha as the readers give it: 1 for opaque pixels and 1 - transmittance, summed over the texels inside the image like the colours
+		uint alpha = (flags >> 1u) & 3u;
+		colour.a = alpha == 0u ? weight : (alpha == 1u ? colour.a : weight-colour.a);
+
+		// Added like a blit, or blended over the layers below like a bracket closed with DQB_BLEND_PREMUL
+		pixel = (flags & 8u) != 0u ? blend_pixel(pixel, colour, DQB_BLEND_PREMUL) : pixel+colour;
+	}
+	return pixel;
+}
+
 void main()
 {
 	ivec2 integer_position = ivec2(gl_GlobalInvocationID.xy);
@@ -624,7 +769,11 @@ void main()
 	vec2 position = vec2(integer_position);
 	int sector = (integer_position.y >> constants.sector_size)*constants.sector_width + (integer_position.x >> constants.sector_size);
 	int entry_position = int(sector_pos[sector]);
+
+	// The layers composited from textures, under what the queue draws
 	vec4 pixel = vec4(0.0);
+	if (constants.layer_count > 0u)
+		pixel = composite_layers(position);
 	if (entry_position >= 0)
 	{
 		int entry_count = int(entry_list[entry_position]);

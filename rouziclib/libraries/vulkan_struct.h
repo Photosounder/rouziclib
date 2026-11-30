@@ -16,6 +16,7 @@
 
 #define RL_VK_FRAMES_IN_FLIGHT 1
 #define RL_VK_DIRTY_RANGES 32
+#define RL_VK_MAX_LAYERS 4		// layers composited from textures at the start of the shader, see vk_layer_add()
 
 typedef struct
 {
@@ -44,6 +45,26 @@ typedef struct
 	int timeout_reported;
 	size_t timing_index;
 } vk_frame_t;
+
+typedef struct
+{
+	VkImage image;			// a 16-bit linear RGBA texture of a layer, which its raster's uploaded rows are copied into
+	VkDeviceMemory memory;
+	VkImageView view;
+	int32_t w, h;
+	VkImageLayout layout;		// VK_IMAGE_LAYOUT_UNDEFINED until its first copy
+	VkBuffer copied_buffer;		// the resource buffer and offset it was last copied from, a change of either needing a whole copy
+	uint64_t copied_offset;
+} vk_layer_image_t;
+
+typedef struct
+{
+	uint64_t offset;		// where the raster's pixels are in the resource buffer
+	int32_t w, h;
+	int32_t y0, y1;			// the rows that changed since the layer was last composited, none when y1 <= y0
+	float map[4];			// texels per framebuffer pixel and the framebuffer position of the first texel, as for a blit
+	uint32_t flags;			// 1: antialiased nearest, bits 1-2: alpha (0 opaque, 1 premultiplied, 2 transmittance), 8: blended over
+} vk_layer_t;
 
 typedef struct
 {
@@ -83,6 +104,17 @@ typedef struct
 	int unified_memory;		// integrated GPU, whose memory the CPU can write directly
 	int swapchain_storage;		// the compute shader writes the swapchain images through swapchain_views
 	int swapchain_dirty;
+
+	// Layers for this frame, composited from textures at the start of the shader under what the drawing queue draws
+	int layers_supported;		// the GPU samples 16-bit linear RGBA images
+	int layer_filter_manual;	// the GPU can't filter them, the shader reading and filtering the rasters from the resource buffer
+	uint32_t max_image_dim;
+	VkSampler layer_sampler;
+	vk_layer_t layer[RL_VK_MAX_LAYERS];
+	int layer_count;
+	vk_layer_image_t layer_image[RL_VK_MAX_LAYERS];
+	vk_layer_image_t empty_image;	// 1x1, cleared, for the texture bindings that no layer uses
+
 	int upscale_nearest;		// with a pixel scale, keep the swapchain at the window's size and blit the framebuffer up into it with
 					// nearest-neighbour, instead of a swapchain of the framebuffer's size that the compositor scales up smoothly
 	int initialised;

@@ -1368,7 +1368,11 @@ int sdl_handle_window_resize(zoom_t *zc)
 	else
 		fb->pixel_scale = fb->pixel_scale_new;
 	fb->real_dim = fb->r.dim;
-	fb->r.dim = idiv_ceil_xyi(fb->r.dim, set_xyi(fb->pixel_scale));
+
+	// The window's size divided by the pixel scale, rounded up, the tolerance keeping exact results such as 1080 / (4/3) from
+	// rounding up to the next pixel
+	fb->r.dim.x = MAXN(1, (int) ceil(fb->real_dim.x / fb->pixel_scale - 1e-9));
+	fb->r.dim.y = MAXN(1, (int) ceil(fb->real_dim.y / fb->pixel_scale - 1e-9));
 	fb->w = fb->r.dim.x;
 	fb->h = fb->r.dim.y;
 

@@ -11,6 +11,7 @@ extern void *drawq_add_to_main_queue(const enum dq_type type);
 extern void drawq_add_sector_id_nopending(int32_t sector_id);
 extern void drawq_add_sector_id(int32_t sector_id);
 extern void drawq_add_sectors_for_area(recti_t bb);
+extern int drawq_sector_has_content(int32_t sector_id);
 extern void drawq_add_sectors_for_already_set_sectors();
 extern void drawq_compile_lists();
 extern void drawq_test1();
