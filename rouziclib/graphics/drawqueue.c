@@ -270,6 +270,8 @@ void drawq_run()
 		ret = clSetKernelArg_wrap(fb->clctx.kernel, 5, sizeof(cl_int), &fb->sector_w);		CL_ERR_NORET("clSetKernelArg (in drawq_run, for fb->sector_w)", ret);
 		ret = clSetKernelArg_wrap(fb->clctx.kernel, 6, sizeof(cl_int), &fb->sector_size);	CL_ERR_NORET("clSetKernelArg (in drawq_run, for fb->sector_size)", ret);
 		ret = clSetKernelArg_wrap(fb->clctx.kernel, 7, sizeof(cl_int), &randseed);		CL_ERR_NORET("clSetKernelArg (in drawq_run, for randseed)", ret);
+		cl_int dither = !fb->dither_off;
+		ret = clSetKernelArg_wrap(fb->clctx.kernel, 8, sizeof(cl_int), &dither);		CL_ERR_NORET("clSetKernelArg (in drawq_run, for dither)", ret);
 
 		global_work_offset[0] = 0;
 		global_work_offset[1] = 0;

@@ -5,6 +5,7 @@
 #endif
 
 extern const char *get_vk_error_string(VkResult err);
+extern int vk_probe();
 extern int vk_init();
 extern void vk_suspend();
 extern void vk_hide_surface_window();

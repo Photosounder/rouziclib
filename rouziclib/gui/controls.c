@@ -117,7 +117,7 @@ int ctrl_checkbox(int *state, const uint8_t *name, rect_t box, col_t colour)
 	else
 		draw_string_bestfit(font, "\xE2\x98\x90", sc_rect(box), 0., 1e30*zc.scrscale, colour, 1., drawing_thickness, ALIG_LEFT, NULL);
 
-	box.p0.x += (8.+font->letter_spacing)*scale/font->line_vspacing;
+	box.p0.x += 9.5*scale/font->line_vspacing;		// 9.5 units after the box, as with rouziclib's font (8 plus its letter spacing), also with fonts whose letters' widths include their spacing (TrueType)
 	draw_string_bestfit(font, name, sc_rect(box), 0., 1e30*zc.scrscale, colour, 1., drawing_thickness, ALIG_LEFT, NULL);
 
 	return butt_state.uponce;
@@ -169,7 +169,7 @@ int ctrl_radio(int state, const uint8_t *name, rect_t box, col_t colour)
 	if (name)
 	{
 		box = rect_add_margin(box, xy(-2.*scale/font->line_vspacing, 0.));
-		box.p0.x += (8.+font->letter_spacing)*scale/font->line_vspacing;
+		box.p0.x += 9.5*scale/font->line_vspacing;		// as for checkboxes
 		draw_string_bestfit(font, name, sc_rect(box), 0., 1e30*zc.scrscale, colour, 1., drawing_thickness, ALIG_LEFT, NULL);
 	}
 

@@ -698,9 +698,9 @@ static int sdl_graphics_mode_available(int mode)
 		return check_ssse3() && check_sse41();
 
 	#ifdef RL_VULKAN
-	// Defer Vulkan device validation until the SDL surface exists
+	// A Vulkan driver with a GPU that can present, the surface itself being checked once the window exists
 	if (mode==DRAWQ_MODE_VULKAN)
-		return 1;
+		return vk_probe();
 	#endif
 
 	return 0;
@@ -780,6 +780,13 @@ static int sdl_graphics_recreate_window(int mode)
 	else if (was_minimised)
 		new_flags |= SDL_WINDOW_MINIMIZED;
 
+	// Android has one window at a time, so the current one goes first there
+	#ifdef __ANDROID__
+	fb->window = NULL;
+	SDL_DestroyWindow(old_window);
+	old_window = NULL;
+	#endif
+
 	// Create the replacement before releasing the current compatible window
 	#if RL_SDL == 2
 	new_window = SDL_CreateWindow(title, old_rect.p0.x, old_rect.p0.y, get_recti_dim(old_rect).x, get_recti_dim(old_rect).y, (Uint32) new_flags);
@@ -797,7 +804,8 @@ static int sdl_graphics_recreate_window(int mode)
 
 	// Replace the old window after successful creation
 	fb->window = new_window;
-	SDL_DestroyWindow(old_window);
+	if (old_window)
+		SDL_DestroyWindow(old_window);
 	SDL_SetWindowMaximumSize(fb->window, fb->maxdim.x, fb->maxdim.y);
 	#if RL_SDL == 3
 	// Keep text input on for an open editor
@@ -1019,10 +1027,17 @@ static int sdl_graphics_init_with_fallback(const char *caller)
 			return 0;
 		fb->use_drawq = sdl_graphics_fallback_mode(failed_mode);
 
-		// Recreate an internally owned window when fallback changes presentation API
+		// Recreate an internally owned window when fallback changes presentation API, or if it can't be (a foreign window, or
+		// a replacement that couldn't be made) draw directly on the current one, rather than leave a mode that isn't initialised
 		if (sdl_graphics_window_api_for_mode(failed_mode) != sdl_graphics_window_api_for_mode(fb->use_drawq))
 			if (!sdl_graphics_recreate_window(fb->use_drawq))
-				return 0;
+			{
+				fb->use_drawq = DRAWQ_MODE_DIRECT;
+				if (fb->window == NULL || !sdl_graphics_init_mode())
+					return 0;
+				fprintf_rl(stderr, "%s: drawing directly on the current window\n", caller);
+				return 1;
+			}
 	}
 
 	// Recover invalid startup values by trying direct rendering
@@ -1306,6 +1321,28 @@ void sdl_graphics_init_full(const char *window_name, xyi_t dim, xyi_t pos, int f
 	fb->real_dim = fb->r.dim;
 	SDL_SetWindowMaximumSize(fb->window, fb->maxdim.x, fb->maxdim.y);
 
+	// A streaming texture made for the size asked for is made again when the window came out another size (Android's is the
+	// screen's), as the resize handling compares with the size just read and wouldn't
+	if (fb->texture)
+	{
+		int tex_w, tex_h;
+		#if RL_SDL == 3
+		float tw=0.f, th=0.f;
+		SDL_GetTextureSize(fb->texture, &tw, &th);
+		tex_w = (int) tw;
+		tex_h = (int) th;
+		#else
+		SDL_QueryTexture(fb->texture, NULL, NULL, &tex_w, &tex_h);
+		#endif
+		if (tex_w != fb->w || tex_h != fb->h)
+		{
+			SDL_DestroyTexture(fb->texture);
+			fb->texture = NULL;
+			if (!sdl_graphics_create_texture())
+				return;
+		}
+	}
+
 #if RL_SDL == 3
 	// Text input stays off until a text editor is open
 	sdl_text_input_on = 0;
@@ -1563,7 +1600,7 @@ static void sdl_flip_fb_internal(int start_drawq)
 		#ifdef LRGB_NODITHER
 		convert_linear_rgb_to_output(NODITHER);
 		#else
-		convert_linear_rgb_to_output(DITHER);
+		convert_linear_rgb_to_output(fb->dither_off ? NODITHER : DITHER);
 		#endif
 		SDL_UnlockTexture(fb->texture);
 		//SDL_UpdateTexture(fb->texture, NULL, fb->srgb, fb->w * 4);

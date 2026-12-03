@@ -278,9 +278,10 @@ void convert_lrgb_framebuffer(int mode, int32_t *lut)
 		{
 			p = fb->r.l[i];
 
-			ps.b = lut[p.r] >> 5;
-			ps.g = lut[p.g] >> 5;
-			ps.r = lut[p.b] >> 5;
+			// Rounded to the nearest level, as dithering averages to
+			ps.b = sat8_u(lut[p.r] + 16 >> 5);
+			ps.g = sat8_u(lut[p.g] + 16 >> 5);
+			ps.r = sat8_u(lut[p.b] + 16 >> 5);
 			//fb->r.srgb[i] = srgb_change_order_pixel(ps, ORDER_BGRA);
 			fb->r.srgb[i] = ps;
 		}

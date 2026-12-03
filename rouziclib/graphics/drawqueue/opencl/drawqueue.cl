@@ -92,7 +92,7 @@ float4 draw_queue(global float *df, global int *poslist, global int *entrylist, 
 	return pv;
 }
 
-kernel /*__attribute__((reqd_work_group_size(16,16,1)))*/ void draw_queue_srgb_kernel(const ulong df_index, const ulong poslist_index, const ulong entrylist_index, global uchar *data_cl, write_only image2d_t srgb, const int sector_w, const int sector_size, const int randseed)
+kernel /*__attribute__((reqd_work_group_size(16,16,1)))*/ void draw_queue_srgb_kernel(const ulong df_index, const ulong poslist_index, const ulong entrylist_index, global uchar *data_cl, write_only image2d_t srgb, const int sector_w, const int sector_size, const int randseed, const int dither)
 {
 	const int2 p = (int2) (get_global_id(0), get_global_id(1));
 	const int fbi = p.y * get_global_size(0) + p.x;
@@ -109,10 +109,10 @@ kernel /*__attribute__((reqd_work_group_size(16,16,1)))*/ void draw_queue_srgb_k
 		return;
 	}
 
-	write_imagef(srgb, p, linear_to_srgb(pv, randseed+fbi));
+	write_imagef(srgb, p, linear_to_srgb(pv, randseed+fbi, dither));
 }
 
-kernel void draw_queue_srgb_buf_kernel(const ulong df_index, const ulong poslist_index, const ulong entrylist_index, global uchar *data_cl, global uchar4 *srgb, const int sector_w, const int sector_size, const int randseed)
+kernel void draw_queue_srgb_buf_kernel(const ulong df_index, const ulong poslist_index, const ulong entrylist_index, global uchar *data_cl, global uchar4 *srgb, const int sector_w, const int sector_size, const int randseed, const int dither)
 {
 	const int2 p = (int2) (get_global_id(0), get_global_id(1));
 	const int fbi = p.y * get_global_size(0) + p.x;
@@ -132,7 +132,7 @@ kernel void draw_queue_srgb_buf_kernel(const ulong df_index, const ulong poslist
 		return;
 	}
 
-	ps = convert_uchar4(linear_to_srgb(pv, randseed+fbi) * 255.f);
+	ps = convert_uchar4(linear_to_srgb(pv, randseed+fbi, dither) * 255.f + (dither ? 0.f : 0.5f));	// rounded without dithering
 	srgb[fbi].x = ps.z;
 	srgb[fbi].y = ps.y;
 	srgb[fbi].z = ps.x;

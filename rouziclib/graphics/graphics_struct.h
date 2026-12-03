@@ -152,6 +152,7 @@ typedef struct
 	void *renderer;
 	void *texture;
 	int fullscreen_on, tex_lock;
+	int dither_off;			// the output conversion to 8 bits without dithering (it dithers by default), at run time
 	recti_t wind_rect;
 	#endif
 

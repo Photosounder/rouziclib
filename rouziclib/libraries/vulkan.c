@@ -10,7 +10,7 @@ typedef struct
 	int32_t sector_width;
 	int32_t sector_size;
 	uint32_t random_seed;
-	uint32_t output_bgra;
+	uint32_t output_flags;		// 1: BGRA byte order, 2: no dithering
 	uint32_t layer_count;		// the layers composited at the start, see vk_layer_add()
 	float output_gamma_inv;		// the gamma output transfer's exponent (1/2.2), 0 for sRGB
 	float layer_map[RL_VK_MAX_LAYERS][4];
@@ -181,6 +181,35 @@ static int vk_has_extension(VkPhysicalDevice device, const char *name)
 				found=1;
 	free(extensions);
 	return found;
+}
+
+int vk_probe()
+{
+	static int result = -1;
+	VkInstance instance;
+	uint32_t device_count=0;
+
+	// Once: whether a Vulkan driver gives an instance and a GPU that can present, before any window exists, so that a device
+	// without a driver (vkCreateInstance() then fails) starts in another mode rather than recreating its window
+	if (result >= 0)
+		return result;
+	result = 0;
+	VkApplicationInfo application_info = { .sType=VK_STRUCTURE_TYPE_APPLICATION_INFO, .pApplicationName="rouziclib", .apiVersion=VK_API_VERSION_1_0 };
+	VkInstanceCreateInfo instance_info = { .sType=VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO, .pApplicationInfo=&application_info };
+	if (vkCreateInstance(&instance_info, NULL, &instance) != VK_SUCCESS)
+		return result;
+
+	// A GPU with the swapchain extension
+	if (vkEnumeratePhysicalDevices(instance, &device_count, NULL) == VK_SUCCESS && device_count)
+	{
+		VkPhysicalDevice *devices = calloc(device_count, sizeof(*devices));
+		if (devices && vkEnumeratePhysicalDevices(instance, &device_count, devices) == VK_SUCCESS)
+			for (uint32_t i=0; i < device_count && result==0; i++)
+				result = vk_has_extension(devices[i], VK_KHR_SWAPCHAIN_EXTENSION_NAME);
+		free(devices);
+	}
+	vkDestroyInstance(instance, NULL);
+	return result;
 }
 
 static int vk_find_device_queue(VkPhysicalDevice device, uint32_t *queue_family, uint32_t *timestamp_valid_bits)
@@ -1398,7 +1427,7 @@ static int vk_drawq_run_frame()
 	}
 
 	// Dispatch one shader invocation for each eight-by-eight tile covering the framebuffer
-	vk_drawq_constants_t constants = { fb->w, fb->h, fb->sector_w, fb->sector_size, rand32(), copy_output && fb->vk.swapchain_format==VK_FORMAT_B8G8R8A8_UNORM };
+	vk_drawq_constants_t constants = { fb->w, fb->h, fb->sector_w, fb->sector_size, rand32(), (copy_output && fb->vk.swapchain_format==VK_FORMAT_B8G8R8A8_UNORM) | (fb->dither_off ? 2 : 0) };
 
 	// The output transfer, encoded by the shader's last step: gamma (2.2 by default) or sRGB
 	if (fb->output_transfer == FB_OUTPUT_GAMMA)

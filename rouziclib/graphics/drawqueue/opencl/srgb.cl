@@ -57,7 +57,7 @@ float3 s8lrgb(float3 s8)
 
 #define max_s 255.f
 
-float4 linear_to_srgb(float4 pl, uint seed)
+float4 linear_to_srgb(float4 pl, uint seed, int dither)
 {
 	const float dith_scale = M_SQRT1_2_F / max_s;
 	const float trans0 = 0.3f * dith_scale;
@@ -75,6 +75,8 @@ float4 linear_to_srgb(float4 pl, uint seed)
 	// Apply dithering
 	float3 t = clamp((min(ps, max_s-ps) - trans0) * trans_mul, 0.f, 1.f);
 	float3 rdm = mix(rdm_u, rdm_g, t);
+	if (dither == 0)
+		rdm = 0.f;	// no dithering, rounded to the nearest level when stored
 	ps = clamp(ps + rdm, 0.f, 1.f);
 
 	// Lower bit depth simulation
