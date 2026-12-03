@@ -222,19 +222,16 @@ void font_parse_mirror_line(char *line, xy_t *pv, int *pid, letter_t *l)
 
 void font_add_line(int pA, int pB, int *lineA, int *lineB, letter_t *l)
 {
-	if (pA!=-1)
-	{
-		if (l->line_count >= 400)
-			fprintf_rl(stderr, "l->line_count has become too large in font_add_line()\n");
-		lineA[l->line_count] = pA + l->pid_offset;
-		lineB[l->line_count] = pB + l->pid_offset;
-		l->line_count++;
-	}
+	if (l->line_count >= 400)
+		fprintf_rl(stderr, "l->line_count has become too large in font_add_line()\n");
+	lineA[l->line_count] = pA + l->pid_offset;
+	lineB[l->line_count] = pB + l->pid_offset;
+	l->line_count++;
 }
 
 void font_parse_lines_line(char *line, xy_t *pv, int *pid, int *lineA, int *lineB, letter_t *l)
 {
-	int i, n, wl, to=0, pA=-1, pB, direction;
+	int i, n, wl, to=0, pA=0, have_pA=0, pB, direction;	// have_pA is needed because any value of pA, including negative ones, can be a valid point
 	const char *p, *pend;
 
 	pend = &line[strlen(line)];		// pointer to line's NULL terminator
@@ -259,10 +256,17 @@ void font_parse_lines_line(char *line, xy_t *pv, int *pid, int *lineA, int *line
 			{
 				if (sscanf(p, "p%d", &pB))
 				{
-					if (pB + l->pid_offset < 0)	// make sure the actual point referenced isn't < 0 when pB is negative
-						pB = l->pid_offset;
+					// Skip references outside the point id table and restart the chain at the next valid point
+					if (pB + l->pid_offset < 0 || pB + l->pid_offset >= 400)
+					{
+						fprintf_rl(stderr, "Glyph %04X references p%d which is out of range (pid_offset %d) in line \"%s\"\n", l->codepoint, pB, l->pid_offset, line);
+						have_pA = 0;
+						to = 0;
+						p = &p[n];
+						continue;
+					}
 
-					if (to)
+					if (to && have_pA)
 					{
 						to = 0;
 
@@ -281,10 +285,13 @@ void font_parse_lines_line(char *line, xy_t *pv, int *pid, int *lineA, int *line
 							font_add_line(i, i+direction, lineA, lineB, l);
 						}
 					}
-					else
+					else if (have_pA)
 						font_add_line(pA, pB, lineA, lineB, l);
 
+					// Remember this point as the start of the next line
 					pA = pB;
+					have_pA = 1;
+					to = 0;
 				}
 			}
 
